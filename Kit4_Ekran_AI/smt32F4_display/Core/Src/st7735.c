@@ -204,7 +204,7 @@ void ST7735_DrawChar(uint16_t x, uint16_t y, char ch, uint16_t color, uint16_t b
 
 	ST7735_WriteCommand(ST7735_WR_RAM);
 
-	uint8_t char_buf[1120];
+	static uint8_t char_buf[1120];
 	uint16_t offset = (uint16_t)(ch - 0x20) * 5;
 	uint16_t idx =0;
 

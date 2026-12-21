@@ -52,10 +52,13 @@
 
 /* USER CODE BEGIN PV */
 
-static volatile uint32_t g_speed_pulse_count = 0U;
-static volatile uint32_t g_last_pulse_tick   = 0U;
-static volatile uint32_t g_measured_rpm      = 0U;
-static volatile uint8_t  g_measured_kmh      = 0U;
+/* Live Expressions'tan canli izlenebilen gercek LM393 hiz sensoru degiskenleri */
+volatile uint32_t g_speed_pulse_count  = 0U;
+volatile uint32_t g_speed_total_pulses = 0U;
+volatile uint32_t g_last_pulse_tick    = 0U;
+volatile uint32_t g_measured_rpm       = 0U;
+volatile uint8_t  g_measured_kmh_x10   = 0U; /* 0.1 km/h (orn. 14 = 1.4 km/h) */
+volatile uint8_t  g_measured_kmh       = 0U; /* tam sayi km/h */
 
 /* USER CODE END PV */
 
@@ -106,8 +109,8 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   Actuators_Init(); // PWM kanallarini baslat, servolari 90 dereceye al, motorlari durdur
-  CAN_Comm_Init();  // CAN filtresini ve RX0 kesmesini aktif et
-  UART_Comm_Init(); // Kit 3'ten gelecek 4 byte UART paketleri icin USART1 kesmesini baslat
+  CAN_Comm_Init();  // CAN acik filtresini ve RX0 kesmesini aktif et (500 kbps, NORMAL)
+  /* Izole Kit 2 <-> Kit 4 testinde Kit 3 UART beklemesi devre disi */
 
   // 5 ms periyot takibi icin ilk zaman damgasi
   uint32_t last_servo_tick = HAL_GetTick();
@@ -116,8 +119,7 @@ int main(void)
 
   // Kit 4'e (0x030) gonderilecek anlik durum degiskenleri
   uint8_t  current_angle   = 90U;
-  uint8_t  applied_speed   = 0U;
-  uint8_t  sys_status      = 0U;
+  uint8_t  sys_status      = SYS_STATUS_STOP;
 
   uint32_t last_speed_tick = HAL_GetTick();
 
@@ -133,43 +135,38 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
-    // Kit 3'ten UART ile yeni veri geldiyse vakit kaybetmeden CAN 0x010 (Kit 4) hattina bas
-    CAN_Bridge_Kit3_Process();
-
-    // 1) Her 5 ms'de bir servo + motor + Fail-Safe kontrolu
+    // 1) Her 5 ms'de bir Live Expressions (test_*) komutlarini gercek servo + motora uygula
+    //    (Izole testte 200 ms Fail-Safe motor durdurma kilidi devre disidir)
     if ((now - last_servo_tick) >= Servo_Period_ms) {
       last_servo_tick = now;
 
-      // Kritik bolge korumali kopya: myCar verisini guvenle local_car'a al
-      DrivingState_t local_car;
-      CAN_Comm_GetState(&local_car);
+      uint8_t cmd_angle = test_angle;
+      uint8_t cmd_gas   = test_gas;
+      uint8_t cmd_dir   = test_dir;
+      uint8_t cmd_estop = test_estop;
 
-      // Direksiyon servosunu hedef aciya yumusakca yaklastir ve anlik aciyi kaydet
-      current_angle = Smooth_Servo(local_car.steering_angle);
+      // MG996R servolarini slew-rate ve 45-135 derece (1250-1750 us) limitleriyle sur
+      current_angle = Smooth_Servo(cmd_angle);
 
-      // Acil fren aktifse motoru aninda durdur, 200 ms paket gelmediyse Fail-Safe'e gec, degilse sur
-      if (local_car.emergency_stop != 0U) {
+      // L298N + TIM2 motorlarini %50 Motor_max korumasiyla sur
+      if (cmd_estop != 0U) {
         Motor_Set(Motor_brake, 0U);
-        applied_speed = 0U;
-        sys_status    = 1U; // Acil Fren
-      } else if (((now - local_car.last_rx_kit1_tick) >= FailSafe_Timeout_ms) ||
-                 ((now - local_car.last_rx_kit3_tick) >= FailSafe_Timeout_ms)) {
-        Motor_Set(Motor_stop, 0U);
-        applied_speed = 0U;
-        sys_status    = 2U; // Fail-Safe (200 ms paket gelmedi)
-      } else {
-        Motor_Set((MotorState_t)local_car.direction, local_car.gas);
-        if (local_car.direction == Motor_stop) {
-          applied_speed = 0U;
+        sys_status = SYS_STATUS_ESTOP; // 1: Acil Fren
+      } else if ((cmd_dir == Motor_forward) || (cmd_dir == Motor_reverse)) {
+        if (cmd_gas > 0U) {
+          Motor_Set((MotorState_t)cmd_dir, cmd_gas);
+          sys_status = SYS_STATUS_NORMAL; // 0: Normal
         } else {
-          // Motor_max %50 sinirli oldugu icin gercek uygulanan guc gazin yarisidir
-          applied_speed = (uint8_t)(local_car.gas / 2U);
+          Motor_Set(Motor_stop, 0U);
+          sys_status = SYS_STATUS_STOP;   // 2: Dur/Stop
         }
-        sys_status = 0U; // Normal
+      } else {
+        Motor_Set(Motor_stop, 0U);
+        sys_status = SYS_STATUS_STOP;     // 2: Dur/Stop
       }
     }
 
-    // 2) Her 500 ms'de bir LM393 darbe sayısından RPM ve km/h hesapla
+    // 2) Her 500 ms'de bir LM393 (PC0 EXTI0) darbe sayisindan gercek RPM ve 0.1 km/h hesapla
     if ((now - last_speed_tick) >= SPEED_CALC_PERIOD_MS) {
       uint32_t elapsed_ms = now - last_speed_tick;
       last_speed_tick = now;
@@ -184,19 +181,19 @@ int main(void)
       uint32_t rpm = (pulses * 60000U) / (SPEED_DISK_SLOTS * elapsed_ms);
       g_measured_rpm = rpm;
 
-      /* km/h = RPM * (pi * cap_m) * (60 / 1000) */
-      float kmh_f = (float)rpm * 3.1415926f * WHEEL_DIAMETER_M * 0.06f;
-      if (kmh_f > 255.0f) {
-        kmh_f = 255.0f;
+      /* km/h = RPM * (pi * cap_m) * (60 / 1000) -> 0.1 km/h icin x10 */
+      float kmh_x10_f = (float)rpm * 3.1415926f * WHEEL_DIAMETER_M * 0.6f;
+      if (kmh_x10_f > 255.0f) {
+        kmh_x10_f = 255.0f;
       }
-      g_measured_kmh = (uint8_t)(kmh_f + 0.5f);
+      g_measured_kmh_x10 = (uint8_t)(kmh_x10_f + 0.5f);
+      g_measured_kmh     = (uint8_t)(g_measured_kmh_x10 / 10U);
     }
 
-    // Her 50 ms'de bir 0x030 telemetri yayini (evde test modunda sahte 0x020 ve 0x010 dahil)
+    // 3) Her 50 ms'de bir gercek sensor hizi (0.1 km/h) + servo acisi + durum/yonu 0x030 ile bas
     if ((now - last_tx_tick) >= Telemetry_Period_ms) {
       last_tx_tick = now;
-      CAN_SendTestPacket();
-      CAN_SendTelemetry((uint8_t)g_measured_kmh, current_angle, sys_status);
+      CAN_SendTelemetry(g_measured_kmh_x10, current_angle, sys_status, test_dir);
     }
   }
   /* USER CODE END 3 */
@@ -260,6 +257,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     if ((now - g_last_pulse_tick) >= SPEED_DEBOUNCE_MS) {
       g_last_pulse_tick = now;
       g_speed_pulse_count++;
+      g_speed_total_pulses++;
     }
   }
 }

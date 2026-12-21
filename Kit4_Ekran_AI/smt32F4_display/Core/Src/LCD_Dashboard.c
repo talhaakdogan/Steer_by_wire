@@ -3,9 +3,10 @@
 //
 
 #include "LCD_Dashboard.h"
-#include "ST7735.h"
+#include "st7735.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #define DEG_TO_RAD          0.0174532925f
 
@@ -37,10 +38,10 @@ typedef struct
 {
     // --- Hiz Kadrani ---
     float displayed_speed;
-    volatile uint16_t target_speed;
+    volatile uint16_t target_speed_x10;
     uint16_t prev_needle_x;
     uint16_t prev_needle_y;
-    char prev_digits[3];
+    char prev_digits[4];
     volatile uint8_t speed_flag;
 
     // --- Direksiyon Acisi ---
@@ -68,14 +69,20 @@ typedef struct
     Point2D_t prev_wheel_l[WHEEL_POLY_CNT];
     Point2D_t prev_wheel_r[WHEEL_POLY_CNT];
 
-    // --- CAN Teshis Satiri ---
-    uint32_t dbg_rx_count;
-    uint8_t  dbg_bus_off;
-    uint8_t  dbg_err_warn;
-    uint8_t  dbg_rec;
-    uint32_t prev_dbg_rx;
-    uint8_t  prev_dbg_flags;
-    uint8_t  prev_dbg_rec;
+    // --- CAN Test Telemetri Satirlari (Sol alt: x=2..98, y=95..125) ---
+    uint8_t  tlm_speed_x10;
+    uint8_t  tlm_servo_angle;
+    uint8_t  tlm_sys_status;
+    uint8_t  tlm_direction;
+    uint8_t  tlm_alive;
+    uint32_t tlm_rx_cnt;
+    uint32_t tlm_esr;
+    char     prev_line1[20];
+    char     prev_line2[20];
+    char     prev_line3[20];
+    char     prev_line4[20];
+    uint16_t prev_col1;
+    uint16_t prev_col4;
     uint32_t last_dbg_tick;
 
     uint32_t last_anim_tick;
@@ -346,10 +353,15 @@ void dashboard_Init(void)
     dash.prev_needle_x = 35;
     dash.prev_needle_y = 25;
 
-    // Hiz kadrani
+    // Hiz kadrani (ondalikli: " 0.0 km/h")
     ST7735_DrawArc(60, 40, 47, 39, 30, -210, ST7735_WHITE);
     ST7735_DrawLine(60, 40, 35, 25, ST7735_WHITE);
-    ST7735_DrawChar(62, 5, '0', ST7735_WHITE, ST7735_BLACK, 2);
+    const char init_digits[4] = { ' ', '0', '.', '0' };
+    for (uint8_t i = 0; i < 4; i++)
+    {
+        ST7735_DrawChar(26U + (uint16_t)i * 12U, 5U, init_digits[i], ST7735_WHITE, ST7735_BLACK, 2);
+        dash.prev_digits[i] = init_digits[i];
+    }
     ST7735_DrawChar(75, 5, 'k', ST7735_WHITE, ST7735_BLACK, 1);
     ST7735_DrawChar(80, 5, 'm', ST7735_WHITE, ST7735_BLACK, 1);
     ST7735_DrawChar(85, 5, '/', ST7735_WHITE, ST7735_BLACK, 1);
@@ -360,26 +372,34 @@ void dashboard_Init(void)
     RenderSteeringYoke(0.0f, 0);
     RenderWheels(0.0f, 0.0f, 0);
 
-    dash.prev_dbg_rx    = 0xFFFFFFFFU;
-    dash.prev_dbg_flags = 0xFFU;
-    dash.prev_dbg_rec   = 0xFFU;
+    dash.tlm_servo_angle = 90U;
+    dash.tlm_sys_status  = 2U;
+    dash.prev_line1[0]   = '\0';
+    dash.prev_line2[0]   = '\0';
+    dash.prev_line3[0]   = '\0';
+    dash.prev_line4[0]   = '\0';
+    dash.prev_col1       = 0xFFFFU;
+    dash.prev_col4       = 0xFFFFU;
+    dash.last_dbg_tick   = 0U;
 }
 
 static void dashboard_UpdateSpeed(void)
 {
-    uint16_t target = dash.target_speed;
-    if (dash.displayed_speed != (float)target || dash.speed_flag == 1)
-    {
-        dash.speed_flag = 0;
-        float diff = (float)target - dash.displayed_speed;
+    uint16_t target_x10 = dash.target_speed_x10;
+    float target_kmh = (float)target_x10 * 0.1f;
 
-        if (diff > -0.1f && diff < 0.1f)
+    if (dash.displayed_speed != target_kmh || dash.speed_flag == 1U)
+    {
+        dash.speed_flag = 0U;
+        float diff = target_kmh - dash.displayed_speed;
+
+        if (diff > -0.05f && diff < 0.05f)
         {
-            dash.displayed_speed = (float)target;
+            dash.displayed_speed = target_kmh;
         }
         else
         {
-            dash.displayed_speed += diff * 0.2f;
+            dash.displayed_speed += diff * 0.25f;
         }
 
         float rad_start = (-210.0f + (dash.displayed_speed) / 160.0f * 240.0f) * DEG_TO_RAD;
@@ -394,18 +414,25 @@ static void dashboard_UpdateSpeed(void)
             dash.prev_needle_y = y0;
         }
 
-        uint16_t int_speed = (uint16_t)(dash.displayed_speed + 0.5f);
-        char current_digits[3];
+        /* 0.1 km/h ondalikli gosterim: " 1.4", "12.5", " 0.0" */
+        uint16_t disp_x10 = (uint16_t)(dash.displayed_speed * 10.0f + 0.5f);
+        if (disp_x10 > 999U) {
+            disp_x10 = 999U;
+        }
+        uint16_t whole = disp_x10 / 10U;
+        uint16_t frac  = disp_x10 % 10U;
 
-        current_digits[0] = (int_speed >= 100) ? ((int_speed / 100) + '0') : ' ';
-        current_digits[1] = (int_speed >= 10)  ? (((int_speed / 10) % 10) + '0') : ' ';
-        current_digits[2] = (int_speed % 10) + '0';
+        char current_digits[4];
+        current_digits[0] = (whole >= 10U) ? (char)((whole / 10U) + '0') : ' ';
+        current_digits[1] = (char)((whole % 10U) + '0');
+        current_digits[2] = '.';
+        current_digits[3] = (char)(frac + '0');
 
-        for (uint8_t i = 0; i < 3; i++)
+        for (uint8_t i = 0; i < 4; i++)
         {
             if (current_digits[i] != dash.prev_digits[i])
             {
-                ST7735_DrawChar(38 + i * 12, 5, current_digits[i], ST7735_WHITE, ST7735_BLACK, 2);
+                ST7735_DrawChar(26U + (uint16_t)i * 12U, 5U, current_digits[i], ST7735_WHITE, ST7735_BLACK, 2);
                 dash.prev_digits[i] = current_digits[i];
             }
         }
@@ -456,14 +483,20 @@ static void dashboard_UpdateWheels(void)
     }
 }
 
+void dashboard_SetSpeedX10(const uint16_t speed_x10)
+{
+    uint16_t clamped = (speed_x10 <= 999U) ? speed_x10 : 999U;
+    if (dash.target_speed_x10 != clamped)
+    {
+        dash.target_speed_x10 = clamped;
+        dash.speed_flag = 1U;
+    }
+}
+
 void dashboard_SetSpeed(const uint16_t speed)
 {
-    uint16_t clamped = (speed <= 160U) ? speed : 160U;
-    if (dash.target_speed != clamped)
-    {
-        dash.target_speed = clamped;
-        dash.speed_flag = 1;
-    }
+    uint16_t clamped = (speed <= 99U) ? speed : 99U;
+    dashboard_SetSpeedX10((uint16_t)(clamped * 10U));
 }
 
 void dashboard_SetSteeringAngle(int16_t angle)
@@ -494,45 +527,89 @@ void dashboard_SetWheelAngles(int16_t left_angle, int16_t right_angle)
     }
 }
 
-void dashboard_SetCanDebug(uint32_t rx_count, uint8_t bus_off, uint8_t err_warn, uint8_t rec)
+void dashboard_SetCanTelemetry(uint8_t speed_x10, uint8_t servo_angle,
+                               uint8_t sys_status, uint8_t direction,
+                               uint8_t alive, uint32_t rx_cnt, uint32_t esr)
 {
-    dash.dbg_rx_count = rx_count;
-    dash.dbg_bus_off  = bus_off;
-    dash.dbg_err_warn = err_warn;
-    dash.dbg_rec      = rec;
+    dash.tlm_speed_x10   = speed_x10;
+    dash.tlm_servo_angle = servo_angle;
+    dash.tlm_sys_status  = sys_status;
+    dash.tlm_direction   = direction;
+    dash.tlm_alive       = alive;
+    dash.tlm_rx_cnt      = rx_cnt;
+    dash.tlm_esr         = esr;
 }
 
-static void dashboard_UpdateCanDebug(uint32_t now)
+static void dashboard_UpdateCanTelemetry(uint32_t now)
 {
-    if ((now - dash.last_dbg_tick) < 200U) {
+    if ((dash.last_dbg_tick != 0U) && ((now - dash.last_dbg_tick) < 100U)) {
         return;
     }
     dash.last_dbg_tick = now;
 
-    uint8_t flags = (uint8_t)((dash.dbg_bus_off ? 2U : 0U) | (dash.dbg_err_warn ? 1U : 0U));
-    if (dash.dbg_rx_count == dash.prev_dbg_rx &&
-        flags == dash.prev_dbg_flags &&
-        dash.dbg_rec == dash.prev_dbg_rec)
-    {
-        return;
+    /* Satir 1 (y=95): Durum ve Yon */
+    const char *st_str  = "STOP";
+    uint16_t    st_col  = ST7735_YELLOW;
+    if (dash.tlm_sys_status == 0U) {
+        st_str = "NORM";
+        st_col = ST7735_GREEN;
+    } else if (dash.tlm_sys_status == 1U) {
+        st_str = "BRK!";
+        st_col = ST7735_RED;
     }
 
-    dash.prev_dbg_rx    = dash.dbg_rx_count;
-    dash.prev_dbg_flags = flags;
-    dash.prev_dbg_rec   = dash.dbg_rec;
-
-    char buf[16];
-    uint16_t color = ST7735_GREEN;
-    if (dash.dbg_bus_off) {
-        color = ST7735_RED;
-        snprintf(buf, sizeof(buf), "CAN BOFF R:%3u", (unsigned)dash.dbg_rec);
-    } else if (dash.dbg_err_warn) {
-        color = ST7735_YELLOW;
-        snprintf(buf, sizeof(buf), "RX:%4lu E:%3u", (unsigned long)(dash.dbg_rx_count % 10000U), (unsigned)dash.dbg_rec);
-    } else {
-        snprintf(buf, sizeof(buf), "RX:%4lu R:%3u ", (unsigned long)(dash.dbg_rx_count % 10000U), (unsigned)dash.dbg_rec);
+    const char *dir_str = "STP";
+    if (dash.tlm_direction == 1U) {
+        dir_str = "FWD";
+    } else if (dash.tlm_direction == 2U) {
+        dir_str = "REV";
     }
-    ST7735_DrawString(4, 118, buf, color, ST7735_BLACK, 1);
+
+    char line1[20];
+    snprintf(line1, sizeof(line1), "ST:%s D:%s   ", st_str, dir_str);
+    if ((strcmp(line1, dash.prev_line1) != 0) || (st_col != dash.prev_col1)) {
+        ST7735_DrawString(2, 95, line1, st_col, ST7735_BLACK, 1);
+        strncpy(dash.prev_line1, line1, sizeof(dash.prev_line1));
+        dash.prev_col1 = st_col;
+    }
+
+    /* Satir 2 (y=103): Ondalikli hiz (" 1.4 km/h") + Servo acisi ("A: 90") */
+    char line2[20];
+    snprintf(line2, sizeof(line2), "%2u.%u km/h A:%3u",
+             (unsigned)(dash.tlm_speed_x10 / 10U),
+             (unsigned)(dash.tlm_speed_x10 % 10U),
+             (unsigned)dash.tlm_servo_angle);
+    if (strcmp(line2, dash.prev_line2) != 0) {
+        ST7735_DrawString(2, 103, line2, ST7735_WHITE, ST7735_BLACK, 1);
+        strncpy(dash.prev_line2, line2, sizeof(dash.prev_line2));
+    }
+
+    /* Satir 3 (y=111): Toplam RX sayaci + ALIVE (Byte 3) */
+    char line3[20];
+    snprintf(line3, sizeof(line3), "RX:%5lu ALV:%3u",
+             (unsigned long)(dash.tlm_rx_cnt % 100000UL),
+             (unsigned)dash.tlm_alive);
+    if (strcmp(line3, dash.prev_line3) != 0) {
+        uint16_t rx_col = (dash.tlm_rx_cnt > 0U) ? ST7735_GREEN : ST7735_YELLOW;
+        ST7735_DrawString(2, 111, line3, rx_col, ST7735_BLACK, 1);
+        strncpy(dash.prev_line3, line3, sizeof(dash.prev_line3));
+    }
+
+    /* Satir 4 (y=119): CAN1 ESR (hex) */
+    uint16_t esr_col = ST7735_GREEN;
+    if ((dash.tlm_esr & 0x00000004UL) != 0UL) {
+        esr_col = ST7735_RED;     /* Bus-Off */
+    } else if ((dash.tlm_esr & 0x00000003UL) != 0UL) {
+        esr_col = ST7735_YELLOW;  /* Error Warning / Passive */
+    }
+
+    char line4[20];
+    snprintf(line4, sizeof(line4), "ESR:%08lX    ", (unsigned long)dash.tlm_esr);
+    if ((strcmp(line4, dash.prev_line4) != 0) || (esr_col != dash.prev_col4)) {
+        ST7735_DrawString(2, 119, line4, esr_col, ST7735_BLACK, 1);
+        strncpy(dash.prev_line4, line4, sizeof(dash.prev_line4));
+        dash.prev_col4 = esr_col;
+    }
 }
 
 void dashboard_UpdateDisplay(void)
@@ -545,5 +622,5 @@ void dashboard_UpdateDisplay(void)
         dashboard_UpdateSteering();
         dashboard_UpdateWheels();
     }
-    dashboard_UpdateCanDebug(current_tick);
+    dashboard_UpdateCanTelemetry(current_tick);
 }

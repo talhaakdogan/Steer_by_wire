@@ -1,12 +1,20 @@
 /**
  * @file    can_comm.c
- * @brief   Kit 4 (STM32F446RE) bxCAN surucusu.
- *          Filter Bank 0 (16-bit ID-List): 0x010, 0x100, 0x110, 0x300.
+ * @brief   Kit 4 (STM32F446RE) izole CAN test surucusu.
+ *          Open filter (ID=0, Mask=0) ile RX FIFO0 kesmesinde 0x030 (4 byte) yakalar.
  */
 #include "can_comm.h"
 
 #define CAN_RX_QUEUE_LEN    16U
 #define CAN_RX_QUEUE_MASK   (CAN_RX_QUEUE_LEN - 1U)
+
+/* Live Expressions CAN teshis degiskenleri */
+volatile uint32_t g_can_rx_cnt                  = 0U;
+volatile uint32_t g_can_esr                     = 0U;
+volatile uint32_t g_can_error_code              = 0U;
+volatile uint8_t  g_can_rx_data[CAN_TEST_DLC]   = {0U, 90U, SYS_STATUS_STOP, 0U};
+volatile uint32_t g_can_last_id                 = 0U;
+volatile uint8_t  g_can_last_dlc                = 0U;
 
 static CAN_HandleTypeDef *s_hcan = NULL;
 
@@ -14,7 +22,6 @@ static volatile CanRxFrame_t s_rxq[CAN_RX_QUEUE_LEN];
 static volatile uint8_t      s_head = 0U;
 static volatile uint8_t      s_tail = 0U;
 static volatile uint32_t     s_rx_overflow = 0U;
-static volatile uint32_t     s_rx_irq_count = 0U;
 
 HAL_StatusTypeDef CanComm_Init(CAN_HandleTypeDef *hcan)
 {
@@ -22,14 +29,14 @@ HAL_StatusTypeDef CanComm_Init(CAN_HandleTypeDef *hcan)
 
     s_hcan = hcan;
 
-    /* 16-bit ID-List modu: Bank 0 tek basina 4 adet 11-bit Standart ID kabul eder */
+    /* Acik filtre (open filter: ID=0, Mask=0): tum paketleri RX FIFO0'a kabul et */
     filter.FilterBank           = 0U;
-    filter.FilterMode           = CAN_FILTERMODE_IDLIST;
-    filter.FilterScale          = CAN_FILTERSCALE_16BIT;
-    filter.FilterIdHigh         = (uint16_t)(CAN_ID_SAFETY_EMERGENCY << 5);
-    filter.FilterIdLow          = (uint16_t)(CAN_ID_STEER_CMD << 5);
-    filter.FilterMaskIdHigh     = (uint16_t)(CAN_ID_DRIVE_FB << 5);
-    filter.FilterMaskIdLow      = (uint16_t)(CAN_ID_TELEMETRY_EXT << 5);
+    filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+    filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+    filter.FilterIdHigh         = 0x0000U;
+    filter.FilterIdLow          = 0x0000U;
+    filter.FilterMaskIdHigh     = 0x0000U;
+    filter.FilterMaskIdLow      = 0x0000U;
     filter.FilterFIFOAssignment = CAN_RX_FIFO0;
     filter.FilterActivation     = ENABLE;
     filter.SlaveStartFilterBank = 14U;
@@ -44,29 +51,8 @@ HAL_StatusTypeDef CanComm_Init(CAN_HandleTypeDef *hcan)
         return HAL_ERROR;
     }
 
+    CanComm_UpdateDiag();
     return HAL_OK;
-}
-
-HAL_StatusTypeDef CanComm_Send(uint32_t std_id, const uint8_t *data, uint8_t dlc)
-{
-    CAN_TxHeaderTypeDef hdr = {0};
-    uint32_t mailbox = 0U;
-
-    if (s_hcan == NULL || data == NULL || dlc > 8U) {
-        return HAL_ERROR;
-    }
-
-    hdr.StdId              = std_id;
-    hdr.IDE                = CAN_ID_STD;
-    hdr.RTR                = CAN_RTR_DATA;
-    hdr.DLC                = dlc;
-    hdr.TransmitGlobalTime = DISABLE;
-
-    if (HAL_CAN_GetTxMailboxesFreeLevel(s_hcan) == 0U) {
-        return HAL_BUSY;
-    }
-
-    return HAL_CAN_AddTxMessage(s_hcan, &hdr, (uint8_t *)data, &mailbox);
 }
 
 uint8_t CanComm_PopFrame(CanRxFrame_t *out_frame)
@@ -85,64 +71,37 @@ uint8_t CanComm_PopFrame(CanRxFrame_t *out_frame)
     return 1U;
 }
 
-void CanComm_ProcessRx(SbwVehicleState_t *state)
+void CanComm_UpdateDiag(void)
+{
+    if (s_hcan == NULL) {
+        return;
+    }
+    g_can_esr        = s_hcan->Instance->ESR;
+    g_can_error_code = HAL_CAN_GetError(s_hcan);
+}
+
+void CanComm_ProcessRx(Kit2Telemetry_t *out_tlm)
 {
     CanRxFrame_t frame;
     uint32_t now = HAL_GetTick();
 
-    if (state == NULL) {
+    CanComm_UpdateDiag();
+
+    if (out_tlm == NULL) {
         return;
     }
 
     while (CanComm_PopFrame(&frame)) {
-        switch (frame.id) {
-            case CAN_ID_SAFETY_EMERGENCY:
-                if (SbwProto_UnpackSafety(frame.data, frame.dlc, &state->safety)) {
-                    state->last_rx_safety_ms = now;
-                    state->has_safety        = 1U;
-                }
-                break;
-
-            case CAN_ID_STEER_CMD:
-                if (SbwProto_UnpackSteerCmd(frame.data, frame.dlc, &state->steer_cmd)) {
-                    state->last_rx_steer_ms = now;
-                }
-                break;
-
-            case CAN_ID_DRIVE_FB:
-                if (SbwProto_UnpackDriveFb(frame.data, frame.dlc, &state->drive_fb)) {
-                    state->last_rx_drive_ms = now;
-                    state->has_drive_fb     = 1U;
-                }
-                break;
-
-            case CAN_ID_TELEMETRY_EXT:
-                if (SbwProto_UnpackTelemetry(frame.data, frame.dlc, &state->telemetry)) {
-                    state->last_rx_tlm_ms = now;
-                    state->has_telemetry  = 1U;
-                }
-                break;
-
-            default:
-                break;
+        if ((frame.id == CAN_TEST_ID_TELEMETRY) && (frame.dlc == CAN_TEST_DLC)) {
+            out_tlm->speed_kmh_x10 = frame.data[0];
+            out_tlm->servo_angle   = frame.data[1];
+            out_tlm->sys_status    = CAN_UNPACK_STATUS(frame.data[2]);
+            out_tlm->direction     = CAN_UNPACK_DIR(frame.data[2]);
+            out_tlm->alive_counter = frame.data[3];
+            out_tlm->last_rx_ms    = now;
+            out_tlm->has_data      = 1U;
         }
     }
-}
-
-void CanComm_GetErrorState(CanErrorState_t *out_err)
-{
-    if (out_err == NULL || s_hcan == NULL) {
-        return;
-    }
-
-    uint32_t esr = s_hcan->Instance->ESR;
-    out_err->bus_off       = ((esr & CAN_ESR_BOFF) != 0U) ? 1U : 0U;
-    out_err->error_passive = ((esr & CAN_ESR_EPVF) != 0U) ? 1U : 0U;
-    out_err->error_warning = ((esr & CAN_ESR_EWGF) != 0U) ? 1U : 0U;
-    out_err->tec           = (uint8_t)((esr & CAN_ESR_TEC_Msk) >> CAN_ESR_TEC_Pos);
-    out_err->rec           = (uint8_t)((esr & CAN_ESR_REC_Msk) >> CAN_ESR_REC_Pos);
-    out_err->rx_overflow   = s_rx_overflow;
-    out_err->rx_irq_count  = s_rx_irq_count;
 }
 
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
@@ -159,18 +118,30 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
             break;
         }
 
+        uint32_t id = (hdr.IDE == CAN_ID_STD) ? hdr.StdId : hdr.ExtId;
+        g_can_rx_cnt++;
+        g_can_last_id    = id;
+        g_can_last_dlc   = (uint8_t)hdr.DLC;
+        g_can_esr        = hcan->Instance->ESR;
+        g_can_error_code = HAL_CAN_GetError(hcan);
+
+        if ((hdr.IDE == CAN_ID_STD) && (hdr.StdId == CAN_TEST_ID_TELEMETRY) && (hdr.DLC == CAN_TEST_DLC)) {
+            for (uint8_t i = 0U; i < CAN_TEST_DLC; i++) {
+                g_can_rx_data[i] = data[i];
+            }
+        }
+
         uint8_t next = (uint8_t)((s_head + 1U) & CAN_RX_QUEUE_MASK);
         if (next == s_tail) {
             s_rx_overflow++;
             continue;
         }
 
-        s_rxq[s_head].id  = (hdr.IDE == CAN_ID_STD) ? hdr.StdId : hdr.ExtId;
+        s_rxq[s_head].id  = id;
         s_rxq[s_head].dlc = (uint8_t)hdr.DLC;
         for (uint8_t i = 0U; i < 8U; i++) {
             s_rxq[s_head].data[i] = data[i];
         }
         s_head = next;
-        s_rx_irq_count++;
     }
 }

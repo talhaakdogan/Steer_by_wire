@@ -8,8 +8,25 @@
  */
 #include "throttle.h"
 #include "app_config.h"
+#include <math.h>
 
 static volatile uint16_t s_adc_buf[THR_ADC_SAMPLES];
+
+/* ADC value -> resistance between wiper and GND (ohm), which is linear in pedal travel.
+ * With B = that resistance, S = total and Rd = pull-down the divider gives
+ *   v = B*Rd / (S*Rd + B*(S - B))   ->   v*B^2 + (Rd - v*S)*B - v*S*Rd = 0            */
+static float Throttle_Linearize(float raw)
+{
+    const float total = THR_R_TOP + THR_R_POT + THR_R_BOTTOM;
+    float v = raw / (float)THR_ADC_FULL_SCALE;
+
+    if (v <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float b = THR_R_PULLDOWN - (v * total);
+    return (sqrtf((b * b) + (4.0f * v * v * total * THR_R_PULLDOWN)) - b) / (2.0f * v);
+}
 
 HAL_StatusTypeDef Throttle_Init(ADC_HandleTypeDef *hadc, TIM_HandleTypeDef *htim_trigger)
 {
@@ -39,11 +56,12 @@ void Throttle_Read(ThrottleData_t *out)
 #endif
 
     /* Map [THR_RAW_MIN .. THR_RAW_MAX] -> [0 .. 1000]; below MIN acts as dead zone */
-    int32_t span = (int32_t)THR_RAW_MAX - (int32_t)THR_RAW_MIN;
-    int32_t pos  = (int32_t)raw - (int32_t)THR_RAW_MIN;
-    if (pos < 0)    { pos = 0; }
-    if (pos > span) { pos = span; }
+    float lo  = Throttle_Linearize((float)THR_RAW_MIN);
+    float hi  = Throttle_Linearize((float)THR_RAW_MAX);
+    float pos = (Throttle_Linearize((float)raw) - lo) / (hi - lo);
+    if (pos < 0.0f) { pos = 0.0f; }
+    if (pos > 1.0f) { pos = 1.0f; }
 
     out->raw      = raw;
-    out->permille = (uint16_t)((pos * (int32_t)THR_MAX_PERMILLE) / span);
+    out->permille = (uint16_t)((pos * (float)THR_MAX_PERMILLE) + 0.5f);
 }

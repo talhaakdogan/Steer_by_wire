@@ -20,7 +20,7 @@
 #define ENC_COUNTS_PER_REV      80      /* 20 detents x 4 edges (TIM encoder TI1+TI2) */
 #define WHEEL_GEAR_TEETH        50      /* teeth on wheel-shaft gear   -> MEASURE & UPDATE */
 #define ENC_GEAR_TEETH          20      /* teeth on encoder-shaft gear -> MEASURE & UPDATE */
-#define STEER_INVERT            0       /* 1 if turning RIGHT gives a NEGATIVE angle   */
+#define STEER_INVERT            1       /* 1 if turning RIGHT gives a NEGATIVE angle   */
 #define STEER_LIMIT_DEG_X10     1440    /* output clamp: +/-144.0 deg                  */
 
 /* Encoder push button (re-centre). Debounce = N x task period. */
@@ -32,8 +32,16 @@
 #define THR_ADC_SAMPLES         16U     /* DMA circular buffer length (averaged) */
 #define THR_ADC_FULL_SCALE      4095U   /* 12-bit ADC                            */
 #define THR_INVERT              0       /* 1 if pedal released reads HIGH        */
-#define THR_RAW_MIN             80U     /* raw at pedal released (+ dead zone) -> CALIBRATE */
-#define THR_RAW_MAX             4000U   /* raw at pedal fully pressed          -> CALIBRATE */
+#define THR_RAW_MIN             330U    /* raw at pedal released (+ dead zone) -> CALIBRATE */
+#define THR_RAW_MAX             3415U   /* raw at pedal fully pressed          -> CALIBRATE */
+
+/* Pedal circuit [ohm]: 3V3 - R_TOP - pot - R_BOTTOM - GND, pull-down from A0 to GND.
+ * The pull-down loads the pot and bends the curve; throttle.c uses these to undo it. */
+#define THR_R_TOP               1000.0f
+#define THR_R_POT               10000.0f
+#define THR_R_BOTTOM            1000.0f
+#define THR_R_PULLDOWN          10000.0f
+
 #define THR_MAX_PERMILLE        1000U   /* output range 0..1000 (= 0.0..100.0 %)            */
 
 #endif /* APP_CONFIG_H */
